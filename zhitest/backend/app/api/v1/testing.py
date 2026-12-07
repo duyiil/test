@@ -47,6 +47,17 @@ class PytestValidateBody(BaseModel):
     allowedNames: list[str] = Field(default_factory=list)
 
 
+class ReviewBody(BaseModel):
+    """US-07.2：提交/通过审核时携带 pytest 草稿，服务端强制跑基线门禁。
+
+    不传 ``pytestCode`` 时保持原有审核行为，避免误伤存量 HTTP 接口用例
+    （Sprint4 的 pytest 草稿生成与持久化由 US-07.1 负责，尚未落库）。
+    """
+
+    pytestCode: str | None = Field(default=None, max_length=100000)
+    declaredVariables: list[str] = Field(default_factory=list)
+
+
 class EditBody(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     description: str | None = Field(default=None, max_length=4000)
@@ -164,11 +175,19 @@ def case_detail(
 def submit(
     version_id: uuid.UUID,
     request: Request,
+    body: ReviewBody | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
-    version = submit_review(db, user, version_id, client_ip(request, settings))
+    version = submit_review(
+        db,
+        user,
+        version_id,
+        client_ip(request, settings),
+        pytest_code=body.pytestCode if body else None,
+        declared_variables=body.declaredVariables if body else [],
+    )
     return success(version_payload(db, version), "已提交审核")
 
 
@@ -176,11 +195,19 @@ def submit(
 def approve(
     version_id: uuid.UUID,
     request: Request,
+    body: ReviewBody | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
-    version = approve_version(db, user, version_id, client_ip(request, settings))
+    version = approve_version(
+        db,
+        user,
+        version_id,
+        client_ip(request, settings),
+        pytest_code=body.pytestCode if body else None,
+        declared_variables=body.declaredVariables if body else [],
+    )
     return success(version_payload(db, version), "审核通过")
 
 

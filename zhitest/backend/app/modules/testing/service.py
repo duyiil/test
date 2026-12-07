@@ -286,6 +286,7 @@ def evaluate_pytest_baseline(
     ip: str | None,
     *,
     declared_variables: list[str] | None = None,
+    stage: str | None = None,
 ) -> dict[str, Any]:
     """US-07.2 审核流复用：在草稿进入审核前做基线校验门禁并留痕。
 
@@ -293,42 +294,112 @@ def evaluate_pytest_baseline(
     "有问题的用例为何被拦"。本函数不改用例状态、不碰数据库表结构，
     因此可安全地与现有 submit_review / approve_version 串联：
     调用方在 gate 返回 allowed=True 后才继续提交审核。
+
+    ``stage`` 记录门禁发生的环节（独立端点 / submit / approve），便于区分
+    "结果上报"与"强制拦截"两类留痕。
     """
     from app.modules.testing.pytest_validator import baseline_gate, validate_pytest_draft
 
     report = validate_pytest_draft(code, declared_variables=declared_variables or [])
     decision = baseline_gate(report)
+    detail: dict[str, Any] = {"decision": decision["decision"], "codes": decision["codes"]}
+    if stage:
+        detail["stage"] = stage
     write_audit(
         db,
         action="pytest.baseline_check",
         actor_id=user.id,
         resource_type="pytest_draft",
-        detail={"decision": decision["decision"], "codes": decision["codes"]},
+        detail=detail,
         ip=ip,
     )
     return decision
 
 
-def submit_review(db: Session, user: User, version_id: uuid.UUID, ip: str | None) -> TestCaseVersion:
+def _enforce_pytest_baseline(
+    db: Session,
+    user: User,
+    code: str,
+    ip: str | None,
+    *,
+    declared_variables: list[str] | None = None,
+    stage: str,
+) -> None:
+    """US-07.2 审核流强制关卡：草稿未过基线校验时阻断提交/通过，并保留拦截留痕。
+
+    ``get_db`` 在异常路径会 rollback，若此处直接抛 AppError，刚写入的
+    ``pytest.baseline_check`` 审计会一并回滚，"有问题的用例为何被拦"就无从追溯。
+    因此拦截前先提交一次；此时尚未修改用例状态，提交内容只有审计与安全相关的
+    会话续期，不会把半个审核动作写进库。
+    """
+    decision = evaluate_pytest_baseline(
+        db,
+        user,
+        code,
+        ip,
+        declared_variables=declared_variables or [],
+        stage=stage,
+    )
+    if decision["allowed"]:
+        return
+    db.commit()
+    raise AppError(
+        422,
+        "VALIDATION_ERROR",
+        "pytest 基线校验未通过，禁止提交审核或通过审核",
+        {
+            "decision": decision["decision"],
+            "codes": decision["codes"],
+            "issues": decision["report"]["issues"],
+            "stage": stage,
+        },
+    )
+
+
+def submit_review(
+    db: Session,
+    user: User,
+    version_id: uuid.UUID,
+    ip: str | None,
+    *,
+    pytest_code: str | None = None,
+    declared_variables: list[str] | None = None,
+) -> TestCaseVersion:
     version = get_version_for_user(db, user, version_id)
     _require_latest(db, version)
     if version.review_status not in {"draft", "rejected"}:
         raise AppError(409, "CONFLICT", "当前状态不能提交审核")
     if not version.assertions:
         raise AppError(422, "VALIDATION_ERROR", "空断言用例不能提交审核")
+    if pytest_code is not None:
+        _enforce_pytest_baseline(
+            db, user, pytest_code, ip, declared_variables=declared_variables, stage="submit"
+        )
     version.review_status = "pending_review"
     db.add(ReviewEvent(version_id=version.id, action="submit", actor_id=user.id, created_at=datetime.now(timezone.utc)))
     write_audit(db, action="case.submit", actor_id=user.id, resource_type="case_version", resource_id=str(version.id), ip=ip)
     return version
 
 
-def approve_version(db: Session, user: User, version_id: uuid.UUID, ip: str | None) -> TestCaseVersion:
+def approve_version(
+    db: Session,
+    user: User,
+    version_id: uuid.UUID,
+    ip: str | None,
+    *,
+    pytest_code: str | None = None,
+    declared_variables: list[str] | None = None,
+) -> TestCaseVersion:
     version = get_version_for_user(db, user, version_id)
     _require_latest(db, version)
     if version.review_status != "pending_review":
         raise AppError(409, "CONFLICT", "只有待审核用例可以通过")
     if not version.assertions:
         raise AppError(422, "VALIDATION_ERROR", "空断言用例不能通过审核")
+    if pytest_code is not None:
+        _enforce_pytest_baseline(
+            db, user, pytest_code, ip, declared_variables=declared_variables, stage="approve"
+        )
     version.review_status = "confirmed"
     now = datetime.now(timezone.utc)
     db.add(ReviewEvent(version_id=version.id, action="approve", actor_id=user.id, created_at=now))
