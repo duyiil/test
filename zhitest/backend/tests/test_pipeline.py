@@ -101,6 +101,9 @@ def test_generation_review_edit_and_reject(client: TestClient, db_session: Sessi
     assert rejected.json()["data"]["events"][-1]["reason"] == "断言依据不足"
 
     second = items[1]
+    unchanged = client.post(f"/api/v1/case-versions/{second['id']}/edit", json={"name": second["name"]})
+    assert unchanged.status_code == 200
+    assert unchanged.json()["data"]["id"] == second["id"]
     edited = client.post(f"/api/v1/case-versions/{second['id']}/edit", json={"name": "已修改的用例"})
     assert edited.status_code == 200
     assert edited.json()["data"]["versionNumber"] == 2

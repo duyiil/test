@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Button, Drawer, Form, Input, Modal, Space, Table, Tabs, Tag, Typography } from "antd";
+import { Alert, Button, Drawer, Form, Input, Modal, Select, Space, Table, Tabs, Tag, Typography } from "antd";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { errorText } from "../api/client";
@@ -22,6 +22,7 @@ export function ReviewPage() {
   const [tab, setTab] = useState("draft");
   const [current, setCurrent] = useState<CaseVersion | null>(null);
   const [name, setName] = useState("");
+  const [dependencies, setDependencies] = useState<string[]>([]);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [message, setMessage] = useState<string | null>(null);
@@ -38,6 +39,11 @@ export function ReviewPage() {
     queryFn: async () => (await listCases(projectId ?? "", tab)).data.items,
     enabled: Boolean(projectId),
   });
+  const dependencyCases = useQuery({
+    queryKey: ["cases", projectId, "dependency-options"],
+    queryFn: async () => (await listCases(projectId ?? "")).data.items,
+    enabled: Boolean(projectId && current),
+  });
 
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: ["cases", projectId] });
@@ -50,7 +56,7 @@ export function ReviewPage() {
       if (action === "submit") return submitCase(current.id);
       if (action === "approve") return approveCase(current.id);
       if (action === "reject") return rejectCase(current.id, reason);
-      return editCase(current.id, { name });
+      return editCase(current.id, { name, dependencies });
     },
     onSuccess: async (envelope) => {
       setMessage(null);
@@ -122,6 +128,7 @@ export function ReviewPage() {
           onClick: () => {
             setCurrent(record);
             setName(record.name);
+            setDependencies(record.dependencies ?? []);
             setMessage(null);
           },
         })}
@@ -159,10 +166,16 @@ export function ReviewPage() {
               <Form.Item label="用例名称">
                 <Input value={name} onChange={(event) => setName(event.target.value)} />
               </Form.Item>
+              <Form.Item label="前置用例">
+                <Select mode="multiple" value={dependencies} onChange={setDependencies}
+                  optionFilterProp="label"
+                  options={(dependencyCases.data ?? []).filter((item) => item.caseId !== current.caseId)
+                    .map((item) => ({ value: item.caseId, label: item.name }))} />
+              </Form.Item>
             </Form>
             <Space wrap>
               <Button onClick={() => act.mutate("edit")} loading={act.isPending}>
-                保存为新版本
+                保存修改
               </Button>
               <Button onClick={() => act.mutate("submit")} disabled={current.reviewStatus !== "draft" && current.reviewStatus !== "rejected"}>
                 提交审核

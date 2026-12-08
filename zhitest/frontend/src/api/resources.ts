@@ -61,6 +61,7 @@ export interface Assertion {
 }
 
 export interface CaseVersion {
+  dependencies?: string[];
   id: string;
   caseId: string;
   projectId: string | null;
@@ -161,7 +162,7 @@ export function rejectCase(versionId: string, reason: string) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/reject`, { reason }));
 }
 
-export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[] }) {
+export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[]; dependencies?: string[] }) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/edit`, body));
 }
 

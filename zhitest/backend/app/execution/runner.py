@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -30,8 +32,9 @@ def execute_run(db: Session, run_id: uuid.UUID, transport: Transport | None = No
     if project is None:
         _finish(db, run, "failed", "项目不存在")
         return
+    base_url = run.snapshot.get("baseUrl") or project.base_url
     try:
-        assert_base_url_allowed(project.base_url)
+        assert_base_url_allowed(base_url)
     except Exception as exc:
         _finish(db, run, "aborted", str(exc))
         return
@@ -46,16 +49,18 @@ def execute_run(db: Session, run_id: uuid.UUID, transport: Transport | None = No
     aborted = False
     failed_cases: set[str] = set()
     variables: dict[str, Any] = {}
+    buffered: dict[int, dict[str, Any]] = {}
     for index, version in enumerate(versions, start=1):
         db.refresh(run)
         now = utcnow()
         run.heartbeat_at = now
         run.lease_expires_at = now + timedelta(seconds=60)
-        if run.cancel_requested or run.status == "cancelling":
+        # A dispatched batch may already have responses. Persist them before cancelling.
+        if index not in buffered and (run.cancel_requested or run.status == "cancelling"):
             _skip_rest(db, run, versions[index - 1 :], index, "用户取消")
             _finish(db, run, "cancelled", "用户取消")
             return
-        if aborted:
+        if index not in buffered and aborted:
             _skip_rest(db, run, versions[index - 1 :], index, "环境异常")
             _finish(db, run, "aborted", "连续连接失败，已中止")
             return
@@ -77,10 +82,9 @@ def execute_run(db: Session, run_id: uuid.UUID, transport: Transport | None = No
             failed_cases.add(str(version.case_id))
             db.commit()
             continue
-        outcome = _execute_case(project.base_url, rendered, sender)
-        if outcome["error_class"] in {"connect_error", "timeout"} and version.method in READ_METHODS and outcome["attempt_count"] == 1:
-            outcome = _execute_case(project.base_url, version, sender)
-            outcome["attempt_count"] = 2
+        if index not in buffered:
+            buffered.update(_execute_read_batch(base_url, versions, index, variables, sender))
+        outcome = buffered.pop(index) if index in buffered else _execute_with_retry(base_url, rendered, sender)
         _save_result(db, run, version, index, outcome)
         if outcome["error_class"] in {"connect_error", "timeout"}:
             consecutive_connect_failures += 1
@@ -101,6 +105,36 @@ def execute_run(db: Session, run_id: uuid.UUID, transport: Transport | None = No
         _finish(db, run, "cancelled", "用户取消")
         return
     _finish(db, run, "succeeded", None)
+
+
+def _execute_with_retry(base_url: str, rendered: Any, sender: Transport) -> dict[str, Any]:
+    outcome = _execute_case(base_url, rendered, sender)
+    if outcome["error_class"] in {"connect_error", "timeout"} and rendered.method in READ_METHODS:
+        outcome = _execute_case(base_url, rendered, sender)
+        outcome["attempt_count"] = 2
+    return outcome
+
+
+def _execute_read_batch(
+    base_url: str,
+    versions: list[TestCaseVersion],
+    index: int,
+    variables: dict[str, Any],
+    sender: Transport,
+) -> dict[int, dict[str, Any]]:
+    requests = []
+    for version in versions[index - 1 : index + 4]:
+        if version.method not in READ_METHODS or version.dependencies or version.extract:
+            break
+        try:
+            requests.append(_render_version(version, variables))
+        except AppError:
+            break
+    if len(requests) < 2:
+        return {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(_execute_with_retry, base_url, request, sender) for request in requests]
+        return {ordinal: future.result() for ordinal, future in enumerate(futures, start=index)}
 
 
 def _render_version(version: TestCaseVersion, variables: dict[str, Any]) -> Any:
@@ -239,6 +273,13 @@ def _skip_rest(db: Session, run: TestRun, versions: list[TestCaseVersion], start
 
 
 def _finish(db: Session, run: TestRun, status: str, reason: str | None) -> None:
+    db.flush()
+    db.refresh(run, with_for_update=True)
+    if run.status not in {"running", "cancelling"}:
+        db.rollback()
+        return
+    if run.status == "cancelling" or run.cancel_requested:
+        status, reason = "cancelled", "用户取消"
     run.status = status
     run.abort_reason = reason
     run.finished_at = datetime.now(timezone.utc)

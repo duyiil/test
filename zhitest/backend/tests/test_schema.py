@@ -16,6 +16,8 @@ def test_phase1_tables_registered() -> None:
         "test_runs",
         "run_results",
         "data_reports",
+        "source_snapshots",
+        "run_artifacts",
         "project_environments",
         "project_members",
         "suites",

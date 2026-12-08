@@ -51,6 +51,7 @@ def prepare_run(
     idempotency_key: str | None,
 ) -> TestRun:
     project = get_owned_project(db, user, project_id)
+    db.refresh(project, with_for_update=True)
     _reject_archived(project)
     _reject_readonly(db, user, project)
     chosen = versions if versions is not None else executable_versions(db, project.id)

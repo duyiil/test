@@ -223,6 +223,7 @@ def version_payload(db: Session, version: TestCaseVersion) -> dict[str, object]:
         "body": version.body,
         "timeout": version.timeout_seconds,
         "assertions": version.assertions,
+        "dependencies": list(version.dependencies or []),
         # US-07.2：pytest 草稿随版本返回，前端/审核页可据此展示门禁依据；
         # 为 null 表示该用例还没有 pytest 草稿（存量 HTTP 用例）。
         "pytestCode": version.pytest_code,
@@ -490,9 +491,19 @@ def edit_version(
     ip: str | None,
     pytest_code: str | None = None,
     declared_variables: list[str] | None = None,
+    dependencies: list[uuid.UUID] | None = None,
 ) -> TestCaseVersion:
     current = get_version_for_user(db, user, version_id)
     _require_latest(db, current)
+    if dependencies is not None:
+        case = db.get(TestCase, current.case_id)
+        if current.case_id in dependencies or len(set(dependencies)) != len(dependencies):
+            raise AppError(422, "DEPENDENCY_INVALID", "前置用例不能重复或指向自身")
+        valid = set(db.scalars(select(TestCase.id).where(
+            TestCase.project_id == case.project_id, TestCase.id.in_(dependencies)
+        )))
+        if valid != set(dependencies):
+            raise AppError(422, "DEPENDENCY_INVALID", "前置用例必须属于同一项目")
     next_status = "pending_review" if current.review_status == "confirmed" else "draft"
     latest_number = db.scalar(
         select(func.max(TestCaseVersion.version_number)).where(TestCaseVersion.case_id == current.case_id)
@@ -514,7 +525,7 @@ def edit_version(
         timeout_seconds=current.timeout_seconds,
         assertions=current.assertions if assertions is None else assertions,
         extract=list(current.extract or []),
-        dependencies=list(current.dependencies or []),
+        dependencies=[str(item) for item in dependencies] if dependencies is not None else list(current.dependencies or []),
         # US-07.2：修改后的新版本继承草稿（未显式改草稿时沿用），
         # 使"修改后需重新审核"仍然受同一套门禁约束。
         pytest_code=pytest_code if pytest_code is not None else current.pytest_code,
@@ -529,6 +540,15 @@ def edit_version(
     )
     if not created.name:
         raise AppError(422, "VALIDATION_ERROR", "用例名称不能为空")
+    if (
+        created.name == current.name
+        and created.description == current.description
+        and created.assertions == current.assertions
+        and created.pytest_code == current.pytest_code
+        and created.declared_variables == (current.declared_variables or [])
+        and created.dependencies == (current.dependencies or [])
+    ):
+        return current
     db.add(created)
     db.flush()
     db.add(
@@ -725,6 +745,7 @@ def run_payload(db: Session, run: TestRun, *, project_name: str | None = None) -
 
 def cancel_run(db: Session, user: User, run_id: uuid.UUID, ip: str | None) -> TestRun:
     run = get_run(db, user, run_id)
+    db.refresh(run, with_for_update=True)
     if run.status in {"succeeded", "failed", "aborted", "cancelled"}:
         raise AppError(409, "CONFLICT", "任务已结束，不能取消")
     if run.status == "queued":
