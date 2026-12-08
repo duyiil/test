@@ -245,3 +245,70 @@ def test_edit_confirmed_requires_revalidation(client: TestClient, db_session: Se
     )
     assert blocked.status_code == 422, blocked.text
     assert _status(client, new_version_id) == "pending_review"
+
+
+def test_draft_persisted_on_submit_and_gates_approve_without_payload(
+    client: TestClient, db_session: Session
+) -> None:
+    """草稿落库后，approve 即使不再传参也必须复检——门禁不依赖调用方自觉。"""
+    project_id = _project(client, "草稿落库")
+    version_id = _draft_version(client, project_id, db_session)
+    submitted = client.post(
+        f"/api/v1/case-versions/{version_id}/submit",
+        json={"pytestCode": VALID_DRAFT},
+    )
+    assert submitted.status_code == 200, submitted.text
+
+    detail = client.get(f"/api/v1/case-versions/{version_id}")
+    assert detail.json()["data"]["pytestCode"] == VALID_DRAFT, "草稿未随版本持久化"
+
+    # 模拟库内草稿被改成有问题的内容（例如生成侧回填了新草稿）
+    from app.models.testing import TestCaseVersion
+
+    version = db_session.get(TestCaseVersion, uuid.UUID(version_id))
+    assert version is not None
+    version.pytest_code = BLOCKING_DRAFT
+    db_session.commit()
+
+    blocked = client.post(f"/api/v1/case-versions/{version_id}/approve")
+    assert blocked.status_code == 422, blocked.text
+    assert blocked.json()["details"]["stage"] == "approve"
+    assert _status(client, version_id) == "pending_review"
+
+
+def test_edit_replaces_draft_and_new_version_is_gated(client: TestClient, db_session: Session) -> None:
+    """修改时替换草稿：新版本继承替换后的草稿，且回到待审核受门禁约束。"""
+    project_id = _project(client, "替换草稿")
+    version_id = _draft_version(client, project_id, db_session)
+    assert (
+        client.post(
+            f"/api/v1/case-versions/{version_id}/submit", json={"pytestCode": VALID_DRAFT}
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/v1/case-versions/{version_id}/approve").status_code == 200
+
+    edited = client.post(
+        f"/api/v1/case-versions/{version_id}/edit",
+        json={"pytestCode": BLOCKING_DRAFT},
+    )
+    assert edited.status_code == 200, edited.text
+    data = edited.json()["data"]
+    assert data["pytestCode"] == BLOCKING_DRAFT, "修改未替换草稿"
+    assert data["reviewStatus"] == "pending_review"
+
+    blocked = client.post(f"/api/v1/case-versions/{data['id']}/approve")
+    assert blocked.status_code == 422, blocked.text
+    assert CODE_EMPTY_ASSERTION in blocked.json()["details"]["codes"]
+
+
+def test_case_without_pytest_draft_keeps_original_review_behavior(
+    client: TestClient, db_session: Session
+) -> None:
+    """存量 HTTP 用例没有 pytest 草稿，审核行为必须与改动前一致（不误伤）。"""
+    project_id = _project(client, "存量用例")
+    version_id = _draft_version(client, project_id, db_session)
+    assert client.post(f"/api/v1/case-versions/{version_id}/submit").status_code == 200
+    assert _status(client, version_id) == "pending_review"
+    assert client.post(f"/api/v1/case-versions/{version_id}/approve").status_code == 200
+    assert _status(client, version_id) == "confirmed"

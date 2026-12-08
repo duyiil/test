@@ -223,6 +223,10 @@ def version_payload(db: Session, version: TestCaseVersion) -> dict[str, object]:
         "body": version.body,
         "timeout": version.timeout_seconds,
         "assertions": version.assertions,
+        # US-07.2：pytest 草稿随版本返回，前端/审核页可据此展示门禁依据；
+        # 为 null 表示该用例还没有 pytest 草稿（存量 HTTP 用例）。
+        "pytestCode": version.pytest_code,
+        "declaredVariables": list(version.declared_variables or []),
         "reviewStatus": version.review_status,
         "enabled": version.enabled,
         "origin": version.origin,
@@ -356,6 +360,36 @@ def _enforce_pytest_baseline(
     )
 
 
+def _resolve_pytest_draft(
+    version: TestCaseVersion,
+    pytest_code: str | None,
+    declared_variables: list[str] | None,
+) -> tuple[str | None, list[str]]:
+    """确定本次审核动作要校验的 pytest 草稿。
+
+    优先级：请求体显式传入 > 版本上已持久化的草稿。请求体优先是为了支持
+    审核人修改后立即复核（不必先落库再校验）；两者都没有时返回 None，
+    表示该用例尚无 pytest 草稿，保持原有 HTTP 用例的审核行为不变。
+    """
+    if pytest_code is not None:
+        return pytest_code, list(declared_variables or [])
+    if version.pytest_code:
+        return version.pytest_code, list(version.declared_variables or [])
+    return None, []
+
+
+def _apply_pytest_draft(
+    version: TestCaseVersion,
+    code: str | None,
+    declared_variables: list[str],
+) -> None:
+    """门禁放行后把草稿写回版本，保证后续 approve 即使不再传参也必然复检。"""
+    if code is None:
+        return
+    version.pytest_code = code
+    version.declared_variables = list(declared_variables)
+
+
 def submit_review(
     db: Session,
     user: User,
@@ -371,10 +405,10 @@ def submit_review(
         raise AppError(409, "CONFLICT", "当前状态不能提交审核")
     if not version.assertions:
         raise AppError(422, "VALIDATION_ERROR", "空断言用例不能提交审核")
-    if pytest_code is not None:
-        _enforce_pytest_baseline(
-            db, user, pytest_code, ip, declared_variables=declared_variables, stage="submit"
-        )
+    code, variables = _resolve_pytest_draft(version, pytest_code, declared_variables)
+    if code is not None:
+        _enforce_pytest_baseline(db, user, code, ip, declared_variables=variables, stage="submit")
+        _apply_pytest_draft(version, code, variables)
     version.review_status = "pending_review"
     db.add(ReviewEvent(version_id=version.id, action="submit", actor_id=user.id, created_at=datetime.now(timezone.utc)))
     write_audit(db, action="case.submit", actor_id=user.id, resource_type="case_version", resource_id=str(version.id), ip=ip)
@@ -396,10 +430,10 @@ def approve_version(
         raise AppError(409, "CONFLICT", "只有待审核用例可以通过")
     if not version.assertions:
         raise AppError(422, "VALIDATION_ERROR", "空断言用例不能通过审核")
-    if pytest_code is not None:
-        _enforce_pytest_baseline(
-            db, user, pytest_code, ip, declared_variables=declared_variables, stage="approve"
-        )
+    code, variables = _resolve_pytest_draft(version, pytest_code, declared_variables)
+    if code is not None:
+        _enforce_pytest_baseline(db, user, code, ip, declared_variables=variables, stage="approve")
+        _apply_pytest_draft(version, code, variables)
     version.review_status = "confirmed"
     now = datetime.now(timezone.utc)
     db.add(ReviewEvent(version_id=version.id, action="approve", actor_id=user.id, created_at=now))
@@ -454,6 +488,8 @@ def edit_version(
     description: str | None,
     assertions: list[dict[str, Any]] | None,
     ip: str | None,
+    pytest_code: str | None = None,
+    declared_variables: list[str] | None = None,
 ) -> TestCaseVersion:
     current = get_version_for_user(db, user, version_id)
     _require_latest(db, current)
@@ -479,6 +515,12 @@ def edit_version(
         assertions=current.assertions if assertions is None else assertions,
         extract=list(current.extract or []),
         dependencies=list(current.dependencies or []),
+        # US-07.2：修改后的新版本继承草稿（未显式改草稿时沿用），
+        # 使"修改后需重新审核"仍然受同一套门禁约束。
+        pytest_code=pytest_code if pytest_code is not None else current.pytest_code,
+        declared_variables=list(
+            declared_variables if declared_variables is not None else (current.declared_variables or [])
+        ),
         review_status=next_status,
         enabled=True,
         origin=current.origin,

@@ -62,6 +62,10 @@ class EditBody(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     description: str | None = Field(default=None, max_length=4000)
     assertions: list[dict] | None = None
+    # US-07.2：修改时可直接替换 pytest 草稿，新版本继承未改动的部分，
+    # 并回到待审核状态受同一套基线门禁约束。
+    pytestCode: str | None = Field(default=None, max_length=100000)
+    declaredVariables: list[str] | None = None
 
 
 class RunBody(BaseModel):
@@ -241,6 +245,8 @@ def edit(
         description=body.description,
         assertions=body.assertions,
         ip=client_ip(request, settings),
+        pytest_code=body.pytestCode,
+        declared_variables=body.declaredVariables,
     )
     return success(version_payload(db, version), "已保存为新版本")
 
