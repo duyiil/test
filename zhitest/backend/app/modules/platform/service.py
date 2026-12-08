@@ -99,27 +99,48 @@ def preview_openapi(raw: str) -> dict[str, Any]:
     from app.modules.ai.openapi_parser import parse_openapi_document
 
     try:
-        return parse_openapi_document(raw)
+        return parse_openapi_document(raw, include_empty_errors=True)
     except ValueError as exc:
         raise AppError(422, "VALIDATION_ERROR", str(exc)) from exc
+
+
+def preview_project_openapi(db: Session, project_id: uuid.UUID, raw: str) -> dict[str, Any]:
+    parsed = preview_openapi(raw)
+    if parsed["errors"]:
+        return {**parsed, "diff": None}
+
+    current = db.scalars(
+        select(ApiEndpoint).where(ApiEndpoint.project_id == project_id, ApiEndpoint.disabled.is_(False))
+    ).all()
+    existing = {(endpoint.method, endpoint.path): endpoint.contract for endpoint in current}
+    incoming = {(item["method"], item["path"]): item for item in parsed["endpoints"]}
+    existing_keys = existing.keys()
+    incoming_keys = incoming.keys()
+    added = incoming_keys - existing_keys
+    missing = existing_keys - incoming_keys
+    changed = {key for key in existing_keys & incoming_keys if existing[key] != incoming[key]}
+    return {
+        **parsed,
+        "diff": {
+            "added": [{"method": method, "path": path} for method, path in sorted(added)],
+            "changed": [{"method": method, "path": path} for method, path in sorted(changed)],
+            "missing": [{"method": method, "path": path} for method, path in sorted(missing)],
+        },
+    }
 
 
 def confirm_openapi(db: Session, user: User, project_id: uuid.UUID, raw: str, ip: str | None) -> dict[str, Any]:
     project = get_owned_project(db, user, project_id)
     parsed = preview_openapi(raw)
-    incoming = parsed["endpoints"]
-    seen: set[tuple[str, str]] = set()
+    if parsed["errors"]:
+        raise AppError(422, "VALIDATION_ERROR", "接口文档存在错误，未导入", parsed["errors"])
+    db.execute(select(Project.id).where(Project.id == project.id).with_for_update()).scalar_one()
+    endpoints = db.scalars(select(ApiEndpoint).where(ApiEndpoint.project_id == project.id)).all()
+    existing = {(endpoint.method, endpoint.path): endpoint for endpoint in endpoints}
+    incoming = {(item["method"], item["path"]): item for item in parsed["endpoints"]}
     saved = 0
-    for item in incoming:
-        key = (str(item["method"]), str(item["path"]))
-        seen.add(key)
-        endpoint = db.scalar(
-            select(ApiEndpoint).where(
-                ApiEndpoint.project_id == project.id,
-                ApiEndpoint.method == key[0],
-                ApiEndpoint.path == key[1],
-            )
-        )
+    for key, item in incoming.items():
+        endpoint = existing.get(key)
         if endpoint is None:
             endpoint = ApiEndpoint(
                 project_id=project.id,
@@ -132,20 +153,24 @@ def confirm_openapi(db: Session, user: User, project_id: uuid.UUID, raw: str, ip
                 created_at=utcnow(),
             )
             db.add(endpoint)
-        else:
+        elif endpoint.contract != item:
             endpoint.spec_version += 1
             endpoint.contract = item
             endpoint.summary = str(item.get("summary") or "")[:200]
             endpoint.disabled = False
             _mark_cases_for_review(db, endpoint)
+        elif endpoint.disabled:
+            endpoint.disabled = False
+        else:
+            continue
         saved += 1
-    db.flush()
-    existing = list(db.scalars(select(ApiEndpoint).where(ApiEndpoint.project_id == project.id)).all())
     disabled = 0
-    for endpoint in existing:
-        if (endpoint.method, endpoint.path) not in seen and not endpoint.disabled:
+    for key, endpoint in existing.items():
+        if key not in incoming and not endpoint.disabled:
             endpoint.disabled = True
+            _mark_cases_for_review(db, endpoint)
             disabled += 1
+    db.flush()
     write_audit(
         db,
         action="openapi.confirm",
@@ -177,7 +202,7 @@ def _mark_cases_for_review(db: Session, endpoint: ApiEndpoint) -> None:
                 name=latest.name,
                 description=latest.description,
                 scenario=latest.scenario,
-                basis="接口契约已更新，需要重新审核。历史执行仍指向旧版本。",
+                basis="接口已从契约中移除，需要重新审核。" if endpoint.disabled else "接口契约已更新，需要重新审核。历史执行仍指向旧版本。",
                 method=latest.method,
                 relative_path=latest.relative_path,
                 headers=latest.headers,
@@ -189,7 +214,7 @@ def _mark_cases_for_review(db: Session, endpoint: ApiEndpoint) -> None:
                 extract=list(latest.extract or []),
                 dependencies=list(latest.dependencies or []),
                 review_status="pending_review",
-                enabled=True,
+                enabled=latest.enabled,
                 origin=latest.origin,
                 created_by=latest.created_by,
                 created_at=utcnow(),

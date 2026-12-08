@@ -16,11 +16,31 @@ import {
   listEndpoints,
   loadDemoContract,
   previewOpenApi,
+  previewOpenApiUrl,
   type GithubDetection,
   type SiteDetection,
 } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { RUN_LABEL, formatTime } from "../utils/format";
+
+function formatOpenApiPreview(data: Awaited<ReturnType<typeof previewOpenApi>>["data"]) {
+  const lines = data.endpoints.map(({ method, path }) => `${method} ${path}`);
+  if (data.diff) {
+    const { added, changed, missing } = data.diff;
+    const groups = [
+      { label: "新增", items: added },
+      { label: "变化", items: changed },
+      { label: "缺失（确认后停用）", items: missing },
+    ];
+    lines.push("", ...groups.flatMap(({ label, items }) => [
+      `${label}（${items.length}）`,
+      ...items.map(({ method, path }) => `  ${method} ${path}`),
+    ]));
+    if (!added.length && !changed.length && !missing.length) lines.push("契约无变化");
+  }
+  lines.push(...[...data.errors, ...(data.warnings ?? [])].map(({ loc, msg }) => `${loc}: ${msg}`));
+  return lines.join("\n") || "没有接口";
+}
 
 export function ProjectDetailPage() {
   const { projectId = "" } = useParams();
@@ -30,6 +50,8 @@ export function ProjectDetailPage() {
   const [taskId, setTaskId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [openApiText, setOpenApiText] = useState("");
+  const [openApiUrl, setOpenApiUrl] = useState("");
+  const [openApiLoading, setOpenApiLoading] = useState(false);
   const [previewText, setPreviewText] = useState("");
   const [githubUrl, setGithubUrl] = useState("");
   const [githubResult, setGithubResult] = useState<GithubDetection | null>(null);
@@ -110,11 +132,6 @@ export function ProjectDetailPage() {
         </Typography.Title>
         <Button onClick={() => navigate("/projects")}>返回列表</Button>
       </Space>
-      <Alert
-        type="info"
-        showIcon
-        message="演示契约是本阶段作者编写的，不是团队缺失的原文档。没有配置密钥时生成仍使用 Mock Provider。"
-      />
       {actionError ? <Alert type="error" showIcon message={actionError} /> : null}
       <Space wrap>
         <Button onClick={() => loadContract.mutate()} loading={loadContract.isPending}>
@@ -143,6 +160,36 @@ export function ProjectDetailPage() {
         </Button>
       </Space>
       <Card title="OpenAPI 3.x / Swagger 2.0">
+        <Space.Compact block style={{ marginBottom: 12 }}>
+          <Input
+            aria-label="OpenAPI 文件 URL"
+            placeholder="https://example.com/openapi.yaml"
+            value={openApiUrl}
+            disabled={openApiLoading}
+            onChange={(event) => setOpenApiUrl(event.target.value)}
+          />
+          <Button
+            disabled={!openApiUrl.trim()}
+            loading={openApiLoading}
+            onClick={async () => {
+              setOpenApiLoading(true);
+              setOpenApiText("");
+              setPreviewText("");
+              setActionError(null);
+              try {
+                const { data } = await previewOpenApiUrl(projectId, openApiUrl.trim());
+                setOpenApiText(data.document);
+                setPreviewText(formatOpenApiPreview(data));
+              } catch (error) {
+                setActionError(errorText(error));
+              } finally {
+                setOpenApiLoading(false);
+              }
+            }}
+          >
+            从 URL 读取并预览
+          </Button>
+        </Space.Compact>
         <Input.TextArea rows={6} value={openApiText} onChange={(event) => setOpenApiText(event.target.value)} placeholder="粘贴 JSON 或 YAML" />
         <Space style={{ marginTop: 12 }}>
           <Button
@@ -150,9 +197,7 @@ export function ProjectDetailPage() {
               try {
                 const result = await previewOpenApi(projectId, openApiText);
                 setActionError(null);
-                const lines = result.data.endpoints.map((item) => `${item.method} ${item.path}`);
-                const notes = (result.data.warnings ?? []).map((item) => item.msg);
-                setPreviewText([...lines, ...notes].join("\n") || "没有接口");
+                setPreviewText(formatOpenApiPreview(result.data));
               } catch (error) {
                 setActionError(errorText(error));
               }
@@ -162,6 +207,7 @@ export function ProjectDetailPage() {
           </Button>
           <Button
             type="primary"
+            disabled={openApiLoading || !openApiText.trim()}
             onClick={async () => {
               try {
                 const result = await confirmOpenApi(projectId, openApiText);

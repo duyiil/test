@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import socket
 import time
+from threading import Thread
 
 from app.core.logging import setup_logging
 from app.db.session import SessionLocal
@@ -27,18 +28,6 @@ def tick(worker_id: str) -> bool:
         db.commit()
     finally:
         db.close()
-    db = SessionLocal()
-    try:
-        task_id = claim_generation_task(db)
-    finally:
-        db.close()
-    if task_id is not None:
-        db = SessionLocal()
-        try:
-            process_generation_task(db, task_id)
-        finally:
-            db.close()
-        return True
     db = SessionLocal()
     try:
         run_id = claim_run(db, worker_id)
@@ -77,10 +66,25 @@ def _mark_run_failed(run_id: object) -> None:
         db.close()
 
 
+def poll_generation() -> None:
+    while True:
+        try:
+            with SessionLocal() as db:
+                task_id = claim_generation_task(db)
+            if task_id is not None:
+                with SessionLocal() as db:
+                    process_generation_task(db, task_id)
+                continue
+        except Exception:
+            logger.exception("generation worker failed")
+        time.sleep(0.5)
+
+
 def main() -> None:
     setup_logging("INFO")
     worker_id = socket.gethostname()
     logger.info("worker %s started", worker_id)
+    Thread(target=poll_generation, name="generation-worker", daemon=True).start()
     while True:
         worked = tick(worker_id)
         if not worked:

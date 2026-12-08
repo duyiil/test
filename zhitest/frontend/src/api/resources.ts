@@ -188,12 +188,21 @@ export function listReports(projectId: string) {
   return unwrap<{ items: ReportItem[] }>(http.get(`/projects/${projectId}/reports`));
 }
 
+type OpenApiPreview = {
+  endpoints: { method: string; path: string; summary: string }[];
+  diff?: Record<"added" | "changed" | "missing", { method: string; path: string }[]> | null;
+  errors: { loc: string; msg: string }[];
+  warnings?: { loc: string; msg: string }[];
+};
+
+export function previewOpenApiUrl(projectId: string, url: string) {
+  return unwrap<OpenApiPreview & { document: string }>(
+    http.post(`/projects/${projectId}/openapi/preview-url`, { url }),
+  );
+}
+
 export function previewOpenApi(projectId: string, document: string) {
-  return unwrap<{
-    endpoints: { method: string; path: string; summary: string }[];
-    errors: { loc: string; msg: string }[];
-    warnings?: { loc: string; msg: string }[];
-  }>(
+  return unwrap<OpenApiPreview>(
     http.post(`/projects/${projectId}/openapi/preview`, { document }),
   );
 }

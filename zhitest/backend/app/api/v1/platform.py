@@ -9,6 +9,7 @@ from app.api.deps import client_ip, get_current_user, get_db
 from app.core.config import Settings, get_settings
 from app.core.responses import success
 from app.models.user import User
+from app.modules.ai.openapi_fetch import fetch_openapi_document
 from app.modules.platform.service import (
     activate_environment,
     add_environment,
@@ -33,7 +34,7 @@ from app.modules.platform.service import (
     mark_all_notifications_read,
     mark_notification_read,
     notification_payload,
-    preview_openapi,
+    preview_project_openapi,
     remove_member,
     report_html,
     restore_project,
@@ -65,6 +66,10 @@ class RunSuiteBody(BaseModel):
 
 class OpenApiBody(BaseModel):
     document: str = Field(min_length=1)
+
+
+class OpenApiUrlBody(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
 
 
 class EnvBody(BaseModel):
@@ -108,6 +113,18 @@ class DefectStatusBody(BaseModel):
     status: str
 
 
+@router.post("/projects/{project_id}/openapi/preview-url")
+def openapi_preview_url(
+    project_id: uuid.UUID,
+    body: OpenApiUrlBody,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    get_owned_project(db, user, project_id)
+    document = fetch_openapi_document(body.url)
+    return success({**preview_project_openapi(db, project_id, document), "document": document})
+
+
 @router.post("/projects/{project_id}/openapi/preview")
 def openapi_preview(
     project_id: uuid.UUID,
@@ -116,7 +133,7 @@ def openapi_preview(
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
     get_owned_project(db, user, project_id)
-    return success(preview_openapi(body.document))
+    return success(preview_project_openapi(db, project_id, body.document))
 
 
 @router.post("/projects/{project_id}/openapi/confirm")

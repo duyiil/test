@@ -10,7 +10,7 @@ import yaml
 _METHODS = ("get", "post", "put", "patch", "delete")
 
 
-def parse_openapi_document(raw: str) -> dict[str, Any]:
+def parse_openapi_document(raw: str, *, include_empty_errors: bool = False) -> dict[str, Any]:
     text = raw.strip()
     if not text:
         raise ValueError("文档为空")
@@ -53,7 +53,7 @@ def parse_openapi_document(raw: str) -> dict[str, Any]:
                 errors.append({"loc": f"paths.{path}.{method}", "msg": str(exc)})
     if len(endpoints) > 300:
         raise ValueError("单次最多导入 300 个接口")
-    if not endpoints:
+    if not endpoints and not (include_empty_errors and errors):
         raise ValueError("没有解析出可导入的接口")
     return {"openapi": version, "endpoints": endpoints, "errors": errors, "warnings": warnings}
 
