@@ -11,9 +11,11 @@ import socket
 import time
 from threading import Thread
 
+from app.core.clock import utcnow
 from app.core.logging import setup_logging
 from app.db.session import SessionLocal
 from app.execution.runner import execute_run
+from app.modules.testing.artifacts import ArtifactStore
 from app.modules.testing.service import claim_generation_task, claim_run, process_generation_task
 
 logger = logging.getLogger("zhitest.worker")
@@ -85,7 +87,17 @@ def main() -> None:
     worker_id = socket.gethostname()
     logger.info("worker %s started", worker_id)
     Thread(target=poll_generation, name="generation-worker", daemon=True).start()
+    next_cleanup = time.monotonic()
     while True:
+        if time.monotonic() >= next_cleanup:
+            try:
+                with SessionLocal.begin() as db:
+                    ArtifactStore().cleanup(db, utcnow())
+            except Exception:
+                logger.exception("evidence cleanup failed")
+                next_cleanup = time.monotonic() + 60
+            else:
+                next_cleanup = time.monotonic() + 3600
         worked = tick(worker_id)
         if not worked:
             time.sleep(0.5)

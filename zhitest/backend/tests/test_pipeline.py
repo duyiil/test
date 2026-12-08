@@ -177,7 +177,7 @@ def test_write_confirmation_cancel_and_report(client: TestClient, db_session: Se
     assert again.status_code == 409
 
 
-def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient, db_session: Session) -> None:
+def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient, db_session: Session, monkeypatch) -> None:
     PRODUCTS.clear()
     PRODUCTS["p-1"] = {"id": "p-1", "name": "演示水杯", "price": "12.5"}
     config = uvicorn.Config(sut_app, host="127.0.0.1", port=8765, log_level="warning")
@@ -217,6 +217,24 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
         body = client.get(f"/api/v1/runs/{run_id}/report")
         assert body.status_code == 200
         assert body.json()["data"]["data"]["passRate"] is not None
+        from datetime import datetime
+
+        from app.modules.testing.artifacts import ArtifactStore
+
+        evidence_url = f"/api/v1/runs/{run_id}/evidence"
+        evidence = client.get(evidence_url)
+        assert evidence.status_code == 200
+        assert evidence.json()["results"]
+        deadline = datetime.fromisoformat(evidence.json()["evidenceExpiresAt"])
+        store = ArtifactStore()
+        assert store.cleanup(db_session, deadline) == 1
+        assert store.cleanup(db_session, deadline) == 0
+        db_session.commit()
+        monkeypatch.setattr("app.modules.testing.artifacts.utcnow", lambda: deadline)
+        assert client.get(evidence_url).status_code == 410
+        summary = client.get(f"/api/v1/runs/{run_id}/report").json()["data"]["data"]
+        assert summary["passRate"] is not None
+        assert all(item["request"] == {} and item["responseBody"] is None for item in summary["results"])
         remote = client.post(
             "/api/v1/projects",
             json={"name": "外网项目", "description": "", "baseUrl": "https://example.com", "envLabel": "测试"},

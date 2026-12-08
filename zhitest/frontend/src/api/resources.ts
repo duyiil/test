@@ -112,6 +112,7 @@ export interface ReportItem {
   runId: string;
   aiStatus: string;
   aiMessage: string;
+  evidenceExpiresAt?: string | null;
   createdAt: string;
   data: {
     status: string;

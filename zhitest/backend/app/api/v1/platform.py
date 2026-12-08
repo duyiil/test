@@ -443,6 +443,24 @@ def schedule_events(schedule_id: uuid.UUID, db: Session = Depends(get_db), user:
     return success({"items": list_schedule_events(db, user, schedule_id)})
 
 
+@router.get("/runs/{run_id}/evidence")
+def download_evidence(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> Response:
+    from fastapi.responses import JSONResponse
+
+    from app.modules.testing.artifacts import ArtifactStore
+
+    report = report_for_run(db, user, run_id)
+    payload = ArtifactStore().read(db, report)
+    return JSONResponse(payload, headers={
+        "Content-Disposition": f'attachment; filename="evidence-{run_id}.json"',
+        "Cache-Control": "private, no-store",
+    })
+
+
 @router.get("/runs/{run_id}/report/export")
 def export_report(
     run_id: uuid.UUID,

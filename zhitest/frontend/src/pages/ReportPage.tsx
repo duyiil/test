@@ -33,6 +33,8 @@ export function ReportPage() {
   }
 
   const data = report.data?.data;
+  const evidenceExpiresAt = report.data?.evidenceExpiresAt;
+  const evidenceExpired = evidenceExpiresAt ? Date.parse(evidenceExpiresAt) <= Date.now() : false;
   return (
     <div className="page-stack">
       <Typography.Title level={3} style={{ margin: 0 }}>
@@ -70,6 +72,13 @@ export function ReportPage() {
             >
               下载 HTML
             </Button>
+            {evidenceExpiresAt && (evidenceExpired ? (
+              <Tag>测试证据已到期</Tag>
+            ) : (
+              <Button icon={<DownloadOutlined />} href={`/api/v1/runs/${activeId}/evidence`}>
+                下载测试证据
+              </Button>
+            ))}
           </Space>
           <Alert
             type={report.data?.aiStatus === "succeeded" ? "success" : report.data?.aiStatus === "mock" ? "info" : "warning"}

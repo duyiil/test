@@ -754,6 +754,7 @@ def report_payload(report: DataReport) -> dict[str, object]:
         "aiStatus": report.ai_status,
         "aiMessage": report.ai_message,
         "createdAt": report.created_at.isoformat(),
+        "evidenceExpiresAt": report.payload.get("evidenceExpiresAt"),
         "data": report.payload,
     }
 
@@ -835,12 +836,19 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
 
         ai_status = "mock"
         ai_message = MockTriageProvider().triage(payload)
+    from app.modules.testing.artifacts import ArtifactStore
+
+    created_at = datetime.now(timezone.utc)
+    store = ArtifactStore()
+    expires_at = created_at + store.retention
+    payload["evidenceExpiresAt"] = expires_at.isoformat()
+    store.archive(db, run.id, payload, expires_at)
     report = DataReport(
         run_id=run.id,
         payload=payload,
         ai_status=ai_status,
         ai_message=ai_message,
-        created_at=datetime.now(timezone.utc),
+        created_at=created_at,
     )
     db.add(report)
     db.flush()
