@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+import io
+import zipfile
 from datetime import timedelta
 
 from fastapi.testclient import TestClient
@@ -47,6 +49,26 @@ def _project(client: TestClient, name: str, base_url: str = "http://127.0.0.1:90
     )
     assert response.status_code == 201, response.text
     return response.json()["data"]["id"]
+
+
+def test_source_snapshot_upload_is_idempotent(client: TestClient, db_session: Session) -> None:
+    project_id = _project(client, "snapshots")
+    url = f"/api/v1/projects/{project_id}/source-snapshots"
+    headers = {"Content-Type": "application/zip"}
+    rejected = client.post(url, content=b"invalid", headers=headers)
+    assert rejected.status_code == 422
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("src/example.py", "VALUE = 42\n")
+    payload = archive.getvalue()
+    first = client.post(url, content=payload, headers=headers)
+    second = client.post(url, content=payload, headers=headers)
+    assert first.status_code == second.status_code == 201
+    data = first.json()["data"]
+    assert data == second.json()["data"]
+    assert data["fileCount"] == 1
+    row = db_session.get(testing_models.SourceSnapshot, (uuid.UUID(project_id), data["snapshotId"]))
+    assert row is not None and row.archive == payload
 
 
 def test_openapi_preview_and_confirm_generates_drafts(client: TestClient, db_session: Session) -> None:

@@ -4,9 +4,11 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import client_ip, get_current_user, get_db
 from app.core.config import Settings, get_settings
+from app.core.errors import AppError
 from app.core.responses import success
 from app.models.user import User
 from app.modules.ai.openapi_fetch import fetch_openapi_document
@@ -45,6 +47,7 @@ from app.modules.platform.service import (
     update_schedule,
 )
 from app.modules.projects.service import get_owned_project
+from app.modules.projects.snapshots import MAX_ARCHIVE_BYTES, save_snapshot, validate_archive
 from app.modules.testing.service import create_run, report_for_run, report_payload
 
 router = APIRouter()
@@ -111,6 +114,33 @@ class RoleBody(BaseModel):
 
 class DefectStatusBody(BaseModel):
     status: str
+
+
+@router.post(
+    "/projects/{project_id}/source-snapshots",
+    status_code=201,
+    openapi_extra={"requestBody": {"required": True, "content": {"application/zip": {
+        "schema": {"type": "string", "format": "binary"},
+    }}}},
+)
+async def upload_source_snapshot(
+    project_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    get_owned_project(db, user, project_id)
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in {"application/zip", "application/octet-stream"}:
+        raise AppError(415, "UNSUPPORTED_MEDIA_TYPE", "请将 ZIP 文件作为请求体上传")
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > MAX_ARCHIVE_BYTES:
+            raise AppError(413, "ZIP_TOO_LARGE", "ZIP 文件超过 10 MiB")
+        payload.extend(chunk)
+    archive = bytes(payload)
+    stats = await run_in_threadpool(validate_archive, archive)
+    return success(save_snapshot(db, project_id, archive, stats), "源码快照已保存")
 
 
 @router.post("/projects/{project_id}/openapi/preview-url")
