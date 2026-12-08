@@ -570,6 +570,7 @@ def create_run(
     versions: list[TestCaseVersion] | None = None,
     suite_id: uuid.UUID | None = None,
     idempotency_key: str | None = None,
+    coverage_endpoint: str | None = None,
 ) -> TestRun:
     from app.modules.platform.service import prepare_run
 
@@ -582,6 +583,7 @@ def create_run(
         versions=versions,
         suite_id=suite_id,
         idempotency_key=idempotency_key,
+        coverage_endpoint=coverage_endpoint,
     )
 
 
@@ -595,6 +597,7 @@ def _create_run_body(
     ip: str | None,
     suite_id: uuid.UUID | None,
     base_url: str,
+    coverage_endpoint: str | None = None,
 ) -> TestRun:
     assert_base_url_allowed(base_url)
     active = db.scalar(
@@ -635,6 +638,12 @@ def _create_run_body(
         "model": model_name,
         "suiteId": str(suite_id) if suite_id else None,
     }
+    # US-08.3：覆盖率地址随任务冻结进快照，执行时不再读配置，保证可复现。
+    # 空串按"未配置"处理，最终落 None。
+    from app.core.config import get_settings as _get_settings
+
+    resolved_coverage = (coverage_endpoint or "").strip() or (_get_settings().coverage_endpoint or "").strip() or None
+    snapshot["coverageEndpoint"] = resolved_coverage
     if project.site_scan:
         snapshot["siteScan"] = project.site_scan
     run = TestRun(
@@ -701,6 +710,7 @@ def run_payload(db: Session, run: TestRun, *, project_name: str | None = None) -
         "confirmWrites": run.confirm_writes,
         "abortReason": run.abort_reason,
         "snapshot": run.snapshot,
+        "coverage": run.coverage,
         "createdAt": run.created_at.isoformat(),
         "startedAt": run.started_at.isoformat() if run.started_at else None,
         "finishedAt": run.finished_at.isoformat() if run.finished_at else None,
@@ -796,6 +806,7 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
         "passRate": rate,
         "passRateText": text,
         "abortReason": run.abort_reason,
+        "coverage": run.coverage,
         "finishedAt": run.finished_at.isoformat() if run.finished_at else None,
         "results": [
             {

@@ -70,6 +70,8 @@ class EditBody(BaseModel):
 
 class RunBody(BaseModel):
     confirm_writes: bool = Field(default=False, alias="confirmWrites")
+    # US-08.3：单次执行可覆盖覆盖率采集地址（不传则用环境配置）。
+    coverage_endpoint: str | None = Field(default=None, alias="coverageEndpoint", max_length=500)
 
     model_config = {"populate_by_name": True}
 
@@ -267,6 +269,7 @@ def start_run(
         confirm_writes=body.confirm_writes,
         ip=client_ip(request, settings),
         idempotency_key=request.headers.get("idempotency-key"),
+        coverage_endpoint=body.coverage_endpoint,
     )
     return success(run_payload(db, run), "执行任务已入队")
 
@@ -316,6 +319,23 @@ def report(
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
     return success(report_payload(report_for_run(db, user, run_id)))
+
+
+@router.get("/runs/{run_id}/coverage")
+def coverage(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """US-08.3：读取一次执行的行覆盖率采集结果。"""
+
+    run = get_run(db, user, run_id)
+    return success(
+        {
+            "runId": str(run.id),
+            "coverage": run.coverage or {"status": "unavailable", "message": "尚未采集"},
+        }
+    )
 
 
 @router.get("/projects/{project_id}/reports")
