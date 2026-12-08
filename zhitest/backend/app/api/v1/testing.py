@@ -8,6 +8,7 @@ from app.api.deps import client_ip, get_current_user, get_db
 from app.core.config import Settings, get_settings
 from app.core.responses import success
 from app.models.user import User
+from app.modules.testing.pytest_validator import baseline_gate, validate_pytest_draft
 from app.modules.testing.service import (
     approve_version,
     cancel_run,
@@ -15,6 +16,7 @@ from app.modules.testing.service import (
     create_run,
     edit_version,
     endpoint_payload,
+    evaluate_pytest_baseline,
     generation_payload,
     get_generation_task,
     get_run,
@@ -39,10 +41,31 @@ class RejectBody(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class PytestValidateBody(BaseModel):
+    code: str = Field(default="", max_length=100000)
+    declaredVariables: list[str] = Field(default_factory=list)
+    allowedNames: list[str] = Field(default_factory=list)
+
+
+class ReviewBody(BaseModel):
+    """US-07.2：提交/通过审核时携带 pytest 草稿，服务端强制跑基线门禁。
+
+    不传 ``pytestCode`` 时保持原有审核行为，避免误伤存量 HTTP 接口用例
+    （Sprint4 的 pytest 草稿生成与持久化由 US-07.1 负责，尚未落库）。
+    """
+
+    pytestCode: str | None = Field(default=None, max_length=100000)
+    declaredVariables: list[str] = Field(default_factory=list)
+
+
 class EditBody(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     description: str | None = Field(default=None, max_length=4000)
     assertions: list[dict] | None = None
+    # US-07.2：修改时可直接替换 pytest 草稿，新版本继承未改动的部分，
+    # 并回到待审核状态受同一套基线门禁约束。
+    pytestCode: str | None = Field(default=None, max_length=100000)
+    declaredVariables: list[str] | None = None
 
 
 class RunBody(BaseModel):
@@ -105,6 +128,43 @@ def cases(
     return success({"items": list_cases(db, user, project_id, review_status)})
 
 
+@router.post("/pytest/validate")
+def validate_pytest(body: PytestValidateBody) -> dict[str, object]:
+    """US-07.2：对 pytest 草稿做基线校验，返回结构化问题报告（结果上报）。
+
+    纯静态校验，不执行草稿代码，也不需要登录态，便于生成侧在提交审核前调用。
+    """
+    report = validate_pytest_draft(
+        body.code,
+        declared_variables=body.declaredVariables,
+        allowed_names=body.allowedNames,
+    )
+    return success(report.to_dict())
+
+
+@router.post("/pytest/baseline-gate")
+def pytest_baseline_gate(
+    body: PytestValidateBody,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """US-07.2 审核门禁：校验草稿并返回放行/拦截决策，同时写审计留痕。
+
+    审核流应在 decision=pass 时才允许用例进入 pending_review / confirmed，
+    实现"有问题的用例被拦截，修改后需重新审核"。
+    """
+    decision = evaluate_pytest_baseline(
+        db,
+        user,
+        body.code,
+        client_ip(request, settings),
+        declared_variables=body.declaredVariables,
+    )
+    return success(decision)
+
+
 @router.get("/case-versions/{version_id}")
 def case_detail(
     version_id: uuid.UUID,
@@ -119,11 +179,19 @@ def case_detail(
 def submit(
     version_id: uuid.UUID,
     request: Request,
+    body: ReviewBody | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
-    version = submit_review(db, user, version_id, client_ip(request, settings))
+    version = submit_review(
+        db,
+        user,
+        version_id,
+        client_ip(request, settings),
+        pytest_code=body.pytestCode if body else None,
+        declared_variables=body.declaredVariables if body else [],
+    )
     return success(version_payload(db, version), "已提交审核")
 
 
@@ -131,11 +199,19 @@ def submit(
 def approve(
     version_id: uuid.UUID,
     request: Request,
+    body: ReviewBody | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
-    version = approve_version(db, user, version_id, client_ip(request, settings))
+    version = approve_version(
+        db,
+        user,
+        version_id,
+        client_ip(request, settings),
+        pytest_code=body.pytestCode if body else None,
+        declared_variables=body.declaredVariables if body else [],
+    )
     return success(version_payload(db, version), "审核通过")
 
 
@@ -169,6 +245,8 @@ def edit(
         description=body.description,
         assertions=body.assertions,
         ip=client_ip(request, settings),
+        pytest_code=body.pytestCode,
+        declared_variables=body.declaredVariables,
     )
     return success(version_payload(db, version), "已保存为新版本")
 

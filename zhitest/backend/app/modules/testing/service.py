@@ -223,6 +223,10 @@ def version_payload(db: Session, version: TestCaseVersion) -> dict[str, object]:
         "body": version.body,
         "timeout": version.timeout_seconds,
         "assertions": version.assertions,
+        # US-07.2：pytest 草稿随版本返回，前端/审核页可据此展示门禁依据；
+        # 为 null 表示该用例还没有 pytest 草稿（存量 HTTP 用例）。
+        "pytestCode": version.pytest_code,
+        "declaredVariables": list(version.declared_variables or []),
         "reviewStatus": version.review_status,
         "enabled": version.enabled,
         "origin": version.origin,
@@ -279,26 +283,157 @@ def _require_latest(db: Session, version: TestCaseVersion) -> None:
         raise AppError(409, "CONFLICT", "只能操作该用例的最新版本")
 
 
-def submit_review(db: Session, user: User, version_id: uuid.UUID, ip: str | None) -> TestCaseVersion:
+def evaluate_pytest_baseline(
+    db: Session,
+    user: User,
+    code: str,
+    ip: str | None,
+    *,
+    declared_variables: list[str] | None = None,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    """US-07.2 审核流复用：在草稿进入审核前做基线校验门禁并留痕。
+
+    返回 ``baseline_gate`` 的决策；无论放行或拦截都写审计日志，便于追溯
+    "有问题的用例为何被拦"。本函数不改用例状态、不碰数据库表结构，
+    因此可安全地与现有 submit_review / approve_version 串联：
+    调用方在 gate 返回 allowed=True 后才继续提交审核。
+
+    ``stage`` 记录门禁发生的环节（独立端点 / submit / approve），便于区分
+    "结果上报"与"强制拦截"两类留痕。
+    """
+    from app.modules.testing.pytest_validator import baseline_gate, validate_pytest_draft
+
+    report = validate_pytest_draft(code, declared_variables=declared_variables or [])
+    decision = baseline_gate(report)
+    detail: dict[str, Any] = {"decision": decision["decision"], "codes": decision["codes"]}
+    if stage:
+        detail["stage"] = stage
+    write_audit(
+        db,
+        action="pytest.baseline_check",
+        actor_id=user.id,
+        resource_type="pytest_draft",
+        detail=detail,
+        ip=ip,
+    )
+    return decision
+
+
+def _enforce_pytest_baseline(
+    db: Session,
+    user: User,
+    code: str,
+    ip: str | None,
+    *,
+    declared_variables: list[str] | None = None,
+    stage: str,
+) -> None:
+    """US-07.2 审核流强制关卡：草稿未过基线校验时阻断提交/通过，并保留拦截留痕。
+
+    ``get_db`` 在异常路径会 rollback，若此处直接抛 AppError，刚写入的
+    ``pytest.baseline_check`` 审计会一并回滚，"有问题的用例为何被拦"就无从追溯。
+    因此拦截前先提交一次；此时尚未修改用例状态，提交内容只有审计与安全相关的
+    会话续期，不会把半个审核动作写进库。
+    """
+    decision = evaluate_pytest_baseline(
+        db,
+        user,
+        code,
+        ip,
+        declared_variables=declared_variables or [],
+        stage=stage,
+    )
+    if decision["allowed"]:
+        return
+    db.commit()
+    raise AppError(
+        422,
+        "VALIDATION_ERROR",
+        "pytest 基线校验未通过，禁止提交审核或通过审核",
+        {
+            "decision": decision["decision"],
+            "codes": decision["codes"],
+            "issues": decision["report"]["issues"],
+            "stage": stage,
+        },
+    )
+
+
+def _resolve_pytest_draft(
+    version: TestCaseVersion,
+    pytest_code: str | None,
+    declared_variables: list[str] | None,
+) -> tuple[str | None, list[str]]:
+    """确定本次审核动作要校验的 pytest 草稿。
+
+    优先级：请求体显式传入 > 版本上已持久化的草稿。请求体优先是为了支持
+    审核人修改后立即复核（不必先落库再校验）；两者都没有时返回 None，
+    表示该用例尚无 pytest 草稿，保持原有 HTTP 用例的审核行为不变。
+    """
+    if pytest_code is not None:
+        return pytest_code, list(declared_variables or [])
+    if version.pytest_code:
+        return version.pytest_code, list(version.declared_variables or [])
+    return None, []
+
+
+def _apply_pytest_draft(
+    version: TestCaseVersion,
+    code: str | None,
+    declared_variables: list[str],
+) -> None:
+    """门禁放行后把草稿写回版本，保证后续 approve 即使不再传参也必然复检。"""
+    if code is None:
+        return
+    version.pytest_code = code
+    version.declared_variables = list(declared_variables)
+
+
+def submit_review(
+    db: Session,
+    user: User,
+    version_id: uuid.UUID,
+    ip: str | None,
+    *,
+    pytest_code: str | None = None,
+    declared_variables: list[str] | None = None,
+) -> TestCaseVersion:
     version = get_version_for_user(db, user, version_id)
     _require_latest(db, version)
     if version.review_status not in {"draft", "rejected"}:
         raise AppError(409, "CONFLICT", "当前状态不能提交审核")
     if not version.assertions:
         raise AppError(422, "VALIDATION_ERROR", "空断言用例不能提交审核")
+    code, variables = _resolve_pytest_draft(version, pytest_code, declared_variables)
+    if code is not None:
+        _enforce_pytest_baseline(db, user, code, ip, declared_variables=variables, stage="submit")
+        _apply_pytest_draft(version, code, variables)
     version.review_status = "pending_review"
     db.add(ReviewEvent(version_id=version.id, action="submit", actor_id=user.id, created_at=datetime.now(timezone.utc)))
     write_audit(db, action="case.submit", actor_id=user.id, resource_type="case_version", resource_id=str(version.id), ip=ip)
     return version
 
 
-def approve_version(db: Session, user: User, version_id: uuid.UUID, ip: str | None) -> TestCaseVersion:
+def approve_version(
+    db: Session,
+    user: User,
+    version_id: uuid.UUID,
+    ip: str | None,
+    *,
+    pytest_code: str | None = None,
+    declared_variables: list[str] | None = None,
+) -> TestCaseVersion:
     version = get_version_for_user(db, user, version_id)
     _require_latest(db, version)
     if version.review_status != "pending_review":
         raise AppError(409, "CONFLICT", "只有待审核用例可以通过")
     if not version.assertions:
         raise AppError(422, "VALIDATION_ERROR", "空断言用例不能通过审核")
+    code, variables = _resolve_pytest_draft(version, pytest_code, declared_variables)
+    if code is not None:
+        _enforce_pytest_baseline(db, user, code, ip, declared_variables=variables, stage="approve")
+        _apply_pytest_draft(version, code, variables)
     version.review_status = "confirmed"
     now = datetime.now(timezone.utc)
     db.add(ReviewEvent(version_id=version.id, action="approve", actor_id=user.id, created_at=now))
@@ -353,6 +488,8 @@ def edit_version(
     description: str | None,
     assertions: list[dict[str, Any]] | None,
     ip: str | None,
+    pytest_code: str | None = None,
+    declared_variables: list[str] | None = None,
 ) -> TestCaseVersion:
     current = get_version_for_user(db, user, version_id)
     _require_latest(db, current)
@@ -378,6 +515,12 @@ def edit_version(
         assertions=current.assertions if assertions is None else assertions,
         extract=list(current.extract or []),
         dependencies=list(current.dependencies or []),
+        # US-07.2：修改后的新版本继承草稿（未显式改草稿时沿用），
+        # 使"修改后需重新审核"仍然受同一套门禁约束。
+        pytest_code=pytest_code if pytest_code is not None else current.pytest_code,
+        declared_variables=list(
+            declared_variables if declared_variables is not None else (current.declared_variables or [])
+        ),
         review_status=next_status,
         enabled=True,
         origin=current.origin,
@@ -492,6 +635,8 @@ def _create_run_body(
         "model": model_name,
         "suiteId": str(suite_id) if suite_id else None,
     }
+    if project.site_scan:
+        snapshot["siteScan"] = project.site_scan
     run = TestRun(
         project_id=project.id,
         status="queued",
@@ -683,6 +828,13 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
             model=settings.llm_model,
             api_key=settings.llm_api_key,
         )
+    else:
+        # 柴诗雨：Mock 研判。无真实模型密钥时，按 7 类内置 bug 规则输出归因，
+        # 状态用 mock 区分于真实模型分析，结论自带来源标注。
+        from app.modules.ai.mock_triage import MockTriageProvider
+
+        ai_status = "mock"
+        ai_message = MockTriageProvider().triage(payload)
     report = DataReport(
         run_id=run.id,
         payload=payload,

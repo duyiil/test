@@ -5,7 +5,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
-os.environ["DATABASE_URL"] = "postgresql+psycopg://zhitest:zhitest@127.0.0.1:5432/zhitest_test"
+os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://zhitest:zhitest@127.0.0.1:5432/zhitest_test")
 os.environ["ZHITEST_ENV"] = "test"
 os.environ["ZHITEST_AUTO_BOOTSTRAP"] = "false"
 os.environ["ZHITEST_ADMIN_USERNAME"] = "admin"

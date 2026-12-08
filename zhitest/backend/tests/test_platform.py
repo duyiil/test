@@ -63,9 +63,168 @@ def test_openapi_preview_and_confirm_generates_drafts(client: TestClient, db_ses
     assert cases[0]["relativePath"] == "/api/items"
     bad = client.post(
         f"/api/v1/projects/{project_id}/openapi/preview",
-        json={"document": "swagger: '2.0'\npaths: {}\n"},
+        json={"document": "info:\n  title: demo\npaths: {}\n"},
     )
     assert bad.status_code == 422
+    assert "只支持 OpenAPI 3.x 或 Swagger 2.0" in bad.json()["message"]
+
+
+def test_openapi_confirm_rejects_partial_document_without_changing_project(
+    client: TestClient, db_session: Session
+) -> None:
+    project_id = _project(client, "atomic-import")
+    root = f"/api/v1/projects/{project_id}"
+    assert client.post(f"{root}/openapi/confirm", json={"document": OPENAPI}).status_code == 200
+    task = client.post(f"{root}/generation-tasks")
+    process_generation_task(db_session, uuid.UUID(task.json()["data"]["id"]))
+    endpoints = client.get(f"{root}/endpoints").json()["data"]
+    cases = client.get(f"{root}/cases").json()["data"]
+    assert cases["items"]
+
+    invalid_path = "  /broken:\n    post: invalid\n"
+    mixed = OPENAPI.replace("/api/items", "/replacement") + invalid_path
+    broken = "openapi: 3.0.3\npaths:\n" + invalid_path
+    for document, valid_count in ((mixed, 1), (broken, 0)):
+        preview = client.post(f"{root}/openapi/preview", json={"document": document})
+        assert preview.status_code == 200, preview.text
+        data = preview.json()["data"]
+        assert len(data["endpoints"]) == valid_count
+        assert data["diff"] is None
+        assert data["errors"][0]["loc"] == "paths./broken.post"
+
+        confirmed = client.post(f"{root}/openapi/confirm", json={"document": document})
+        assert confirmed.status_code == 422, confirmed.text
+        assert confirmed.json()["details"] == data["errors"]
+        assert client.get(f"{root}/endpoints").json()["data"] == endpoints
+        assert client.get(f"{root}/cases").json()["data"] == cases
+
+
+def test_openapi_url_preview_can_confirm_the_fetched_document(client: TestClient, monkeypatch) -> None:
+    project_id = _project(client, "url-import")
+    root = f"/api/v1/projects/{project_id}"
+    url = "https://example.com/openapi.yaml"
+
+    def fetch(requested_url: str) -> str:
+        assert requested_url == url
+        return OPENAPI
+
+    monkeypatch.setattr("app.api.v1.platform.fetch_openapi_document", fetch)
+    preview = client.post(f"{root}/openapi/preview-url", json={"url": url})
+    assert preview.status_code == 200, preview.text
+    data = preview.json()["data"]
+    assert data["endpoints"][0]["path"] == "/api/items"
+    assert data["document"] == OPENAPI
+    assert data["diff"] == {"added": [{"method": "GET", "path": "/api/items"}], "changed": [], "missing": []}
+    assert client.get(f"{root}/endpoints").json()["data"]["items"] == []
+    confirmed = client.post(f"{root}/openapi/confirm", json={"document": data["document"]})
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["data"]["saved"] == 1
+
+
+def test_openapi_reimport_only_reopens_affected_cases(client: TestClient, db_session: Session) -> None:
+    project_id = _project(client, "openapi-diff")
+    root = f"/api/v1/projects/{project_id}"
+    same = "  /same:\n    get:\n      responses: {\"200\": {description: ok}}\n"
+    removed = "  /removed:\n    get:\n      responses: {\"200\": {description: ok}}\n"
+    original = OPENAPI + same + removed
+    assert client.post(f"{root}/openapi/confirm", json={"document": original}).status_code == 200
+    before = client.get(f"{root}/endpoints").json()["data"]
+    task = client.post(f"{root}/generation-tasks")
+    process_generation_task(db_session, uuid.UUID(task.json()["data"]["id"]))
+    cases_url = f"{root}/cases"
+    for item in client.get(cases_url).json()["data"]["items"]:
+        version = f"/api/v1/case-versions/{item['id']}"
+        assert client.post(f"{version}/submit").status_code == 200
+        assert client.post(f"{version}/approve").status_code == 200
+    before_cases = client.get(cases_url).json()["data"]
+    assert {item["relativePath"] for item in before_cases["items"]} == {"/api/items", "/same", "/removed"}
+
+    identical = client.post(f"{root}/openapi/confirm", json={"document": original})
+    assert identical.status_code == 200, identical.text
+    assert identical.json()["data"]["saved"] == 0
+    assert client.get(f"{root}/endpoints").json()["data"] == before
+    assert client.get(cases_url).json()["data"] == before_cases
+
+    updated = OPENAPI.replace("列表", "新列表") + same + removed.replace("/removed", "/added")
+    preview = client.post(f"{root}/openapi/preview", json={"document": updated})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["data"]["diff"] == {
+        "added": [{"method": "GET", "path": "/added"}],
+        "changed": [{"method": "GET", "path": "/api/items"}],
+        "missing": [{"method": "GET", "path": "/removed"}],
+    }
+    assert client.get(f"{root}/endpoints").json()["data"] == before
+    confirmed = client.post(f"{root}/openapi/confirm", json={"document": updated})
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["data"] == {"saved": 2, "disabled": 1, "errors": []}
+    versions = client.get(cases_url).json()["data"]["items"]
+    assert {(item["relativePath"], item["reviewStatus"], item["versionNumber"]) for item in versions} == {
+        ("/api/items", "pending_review", 2),
+        ("/removed", "pending_review", 2),
+        ("/same", "confirmed", 1),
+    }
+
+
+SWAGGER2 = """
+swagger: "2.0"
+info:
+  title: legacy
+  version: "1"
+basePath: /v2
+paths:
+  /pets:
+    get:
+      summary: 列表
+      parameters:
+        - name: limit
+          in: query
+          type: integer
+      responses:
+        "200":
+          description: ok
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/Pet"
+    post:
+      summary: 创建
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/Pet"
+      responses:
+        "201":
+          $ref: "#/responses/Created"
+definitions:
+  Pet:
+    type: object
+    properties:
+      name:
+        type: string
+responses:
+  Created:
+    description: created
+    schema:
+      type: object
+"""
+
+
+def test_swagger2_parses_basepath_body_and_refs() -> None:
+    from app.modules.ai.openapi_parser import parse_openapi_document
+
+    parsed = parse_openapi_document(SWAGGER2)
+    assert parsed["openapi"] == "2.0"
+    by_key = {(item["method"], item["path"]): item for item in parsed["endpoints"]}
+    assert set(by_key) == {("GET", "/v2/pets"), ("POST", "/v2/pets")}
+    listing = by_key[("GET", "/v2/pets")]
+    assert listing["query"] == [{"name": "limit", "type": "integer", "required": False}]
+    assert listing["responses"]["200"] == {"type": "array"}
+    creating = by_key[("POST", "/v2/pets")]
+    assert creating["body"] == {"type": "object", "properties": {"name": {"type": "string"}}}
+    assert creating["responses"]["201"] == {"type": "object"}
+    assert parsed["warnings"] == []
 
 
 def test_openapi_path_param_without_example_uses_schema_type() -> None:

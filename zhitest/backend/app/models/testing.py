@@ -83,6 +83,10 @@ class TestCaseVersion(Base):
     assertions: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     extract: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     dependencies: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    # US-07.2：随用例版本持久化的 pytest 草稿。落库后审核门禁不再依赖调用方传参，
+    # 有草稿即必然校验；为 NULL 表示该用例尚无 pytest 草稿（存量 HTTP 用例），保持原行为。
+    pytest_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    declared_variables: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     review_status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     origin: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
